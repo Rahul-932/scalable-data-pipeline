@@ -1,0 +1,188 @@
+name: Data Pipeline CI/CD
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+env:
+  PYTHON_VERSION: "3.11"
+
+jobs:
+  # ─── Lint & Format ──────────────────────────────────────────────────────────
+  lint:
+    name: Lint & Format Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install linting tools
+        run: pip install flake8 black isort
+
+      - name: Run Black (format check)
+        run: black --check ingestion/ orchestration/ warehouse/ tests/
+
+      - name: Run isort (import order)
+        run: isort --check-only ingestion/ orchestration/ tests/
+
+      - name: Run flake8 (style)
+        run: flake8 ingestion/ orchestration/ tests/ --max-line-length=100
+
+  # ─── Unit Tests ─────────────────────────────────────────────────────────────
+  unit-tests:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run unit tests with coverage
+        run: |
+          pytest tests/test_ingestion.py tests/test_transformations.py \
+            -v --tb=short \
+            --cov=ingestion --cov=warehouse \
+            --cov-report=xml --cov-report=term-missing \
+            --cov-fail-under=80
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          file: ./coverage.xml
+          fail_ci_if_error: false
+
+  # ─── dbt Compile Check ──────────────────────────────────────────────────────
+  dbt-compile:
+    name: dbt Model Compilation
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dbt
+        run: pip install dbt-postgres==1.7.*
+
+      - name: Create dbt profiles
+        run: |
+          mkdir -p ~/.dbt
+          cat > ~/.dbt/profiles.yml << EOF
+          data_pipeline:
+            target: ci
+            outputs:
+              ci:
+                type: postgres
+                host: localhost
+                port: 5432
+                user: ci_user
+                password: ci_pass
+                dbname: ci_db
+                schema: public
+          EOF
+
+      - name: dbt compile (syntax check)
+        run: |
+          cd transformation
+          dbt compile --profiles-dir ~/.dbt --target ci
+
+      - name: dbt deps
+        run: |
+          cd transformation
+          dbt deps
+
+  # ─── Docker Build ───────────────────────────────────────────────────────────
+  docker-build:
+    name: Docker Build Validation
+    runs-on: ubuntu-latest
+    needs: [unit-tests, dbt-compile]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate docker-compose syntax
+        run: docker compose config
+
+      - name: Build images
+        run: docker compose build --no-cache
+
+  # ─── Integration Tests ──────────────────────────────────────────────────────
+  integration-tests:
+    name: Integration Tests
+    runs-on: ubuntu-latest
+    needs: docker-build
+    if: github.ref == 'refs/heads/main'
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: test_pipeline
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run integration tests
+        env:
+          DATABASE_URL: postgresql://test:test@localhost:5432/test_pipeline
+          S3_ENDPOINT_URL: http://localhost:9000
+        run: |
+          pytest tests/test_pipeline_e2e.py -v --tb=short
+
+  # ─── Deploy (main branch only) ──────────────────────────────────────────────
+  deploy:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: integration-tests
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deploy Airflow DAGs
+        run: |
+          echo "Syncing DAGs to production Airflow..."
+          # In real setup: rsync or S3 sync DAGs to Airflow instance
+          echo "✅ DAGs deployed"
+
+      - name: Run dbt migrations
+        run: |
+          echo "Running dbt on production..."
+          # In real setup: dbt run --target prod
+          echo "✅ dbt models refreshed"
+
+      - name: Notify deployment
+        run: |
+          echo "🚀 Production deployment complete!"
+          # In real setup: Slack webhook notification

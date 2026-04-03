@@ -1,0 +1,37 @@
+name: 'data_pipeline'
+version: '1.0.0'
+config-version: 2
+
+profile: 'data_pipeline'
+
+model-paths: ["models"]
+analysis-paths: ["analyses"]
+test-paths: ["tests"]
+seed-paths: ["seeds"]
+macro-paths: ["macros"]
+snapshot-paths: ["snapshots"]
+
+target-path: "target"
+clean-targets:
+  - "target"
+  - "dbt_packages"
+
+models:
+  data_pipeline:
+    bronze:
+      +materialized: table
+      +schema: bronze
+      +tags: ["bronze", "raw"]
+    silver:
+      +materialized: incremental
+      +schema: silver
+      +tags: ["silver", "cleaned"]
+      +incremental_strategy: merge
+    gold:
+      +materialized: table
+      +schema: gold
+      +tags: ["gold", "business"]
+
+vars:
+  pipeline_start_date: '2024-01-01'
+  pipeline_batch_size: 10000
